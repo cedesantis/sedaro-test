@@ -29,8 +29,8 @@ jobs:
       - run: pip install -r app/requirements.txt pytest
       - run: pytest app/tests/ -v
         env:
-          REDIS_URL: redis://localhost:6379/0
-          DATABASE_URL: sqlite:///:memory:
+          REDIS_URL: "redis://localhost:6379/0"
+          DATABASE_URL: "sqlite:///:memory:"
 
   build:
     name: Build
