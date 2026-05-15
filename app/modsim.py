@@ -1,7 +1,5 @@
 # MODELING & SIMULATION
 
-from random import random
-
 import numpy as np
 
 def propagate_velocity(time_step, position, velocity, other_position, m_other):
@@ -57,10 +55,14 @@ agents = {
     'Body1': [
         {
             'consumed': '''(
+                prev!(timeStep),
+                prev!(position),
                 prev!(velocity),
+                agent!(Body2).position,
+                agent!(Body2).mass,
             )''',
             'produced': '''velocity''',
-            'function': identity,
+            'function': propagate_velocity,
         },
         {
             'consumed': '''(

@@ -38,6 +38,9 @@ interface FormData {
 const SimulateForm: React.FC = () => {
   const navigate = useNavigate();
 
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [jobStatus, setJobStatus] = useState<string | null>(null);
+
   const [formData, setFormData] = useState<FormData>({
     Body1: { position: {x: -0.73, y: 0, z: 0}, velocity: {x: 0, y: -0.0015, z: 0}, mass: 1 },
     Body2: { position: {x: 60.34, y: 0, z: 0}, velocity: {x: 0, y: 0.13, z: 0}, mass: 0.0123 },
@@ -52,20 +55,35 @@ const SimulateForm: React.FC = () => {
   const handleSubmit = useCallback(
     async (e: React.FormEvent) => {
       e.preventDefault();
+      setIsSubmitting(true);
+      setJobStatus('Submitting...');
       try {
         const response = await fetch('http://localhost:8000/simulation', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(formData),
         });
-        if (!response.ok) {
-          throw new Error('Network response was not ok');
+        if (!response.ok) throw new Error('Network response was not ok');
+
+        const { job_id } = await response.json();
+        setJobStatus('Running simulation...');
+
+        // Poll until the job completes
+        while (true) {
+          await new Promise((r) => setTimeout(r, 500));
+          const statusRes = await fetch(`http://localhost:8000/simulation/status/${job_id}`);
+          const { status } = await statusRes.json();
+          if (status === 'SUCCESS') {
+            navigate(Routes.SIMULATION);
+            break;
+          } else if (status === 'FAILURE') {
+            throw new Error('Simulation failed on the server');
+          }
         }
-        navigate(Routes.SIMULATION);
       } catch (error) {
         console.error('Error:', error);
+        setJobStatus('Error — check the console');
+        setIsSubmitting(false);
       }
     },
     [formData]
@@ -263,8 +281,11 @@ const SimulateForm: React.FC = () => {
               required
             />
           </FormField>
-          <Flex justify="center" m="5">
-            <Button type="submit">Submit</Button>
+          <Flex justify="center" align="center" direction="column" m="5" gap="2">
+            <Button type="submit" disabled={isSubmitting}>
+              {isSubmitting ? 'Running...' : 'Submit'}
+            </Button>
+            {jobStatus && <span style={{ fontSize: '0.85rem', color: 'gray' }}>{jobStatus}</span>}
           </Flex>
         </Form>
       </Card>

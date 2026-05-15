@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <style>
+    body { font-family: Calibri, Arial, sans-serif; font-size: 11pt; max-width: 800px; margin: 40px auto; color: #222; line-height: 1.5; }
+    h1 { font-size: 18pt; color: #1a1a2e; border-bottom: 2px solid #1a1a2e; padding-bottom: 6px; }
+    h2 { font-size: 14pt; color: #1a1a2e; margin-top: 28px; }
+    h3 { font-size: 11pt; color: #444; margin-bottom: 4px; }
+    p { margin: 6px 0 12px 0; }
+    ul, ol { margin: 4px 0 12px 0; padding-left: 22px; }
+    li { margin-bottom: 4px; }
+    code { font-family: Consolas, monospace; background: #f4f4f4; padding: 1px 5px; border-radius: 3px; font-size: 10pt; }
+    pre { font-family: Consolas, monospace; background: #f4f4f4; padding: 12px 16px; border-radius: 4px; font-size: 10pt; overflow-x: auto; margin: 8px 0 14px 0; }
+    table { border-collapse: collapse; width: 100%; margin-bottom: 14px; }
+    th { background: #1a1a2e; color: white; padding: 7px 12px; text-align: left; font-size: 10pt; }
+    td { padding: 6px 12px; border-bottom: 1px solid #ddd; font-size: 10pt; }
+    .section { margin-bottom: 28px; }
+    .label { font-weight: bold; }
+  </style>
+</head>
+<body>
+
+<h1>Sedaro Nano &mdash; Submission Write-Up</h1>
+
+<div class="section">
+<h2>Overview</h2>
+<p>
+  After reviewing the codebase, I focused on the <strong>Workflows track</strong> because the role description centers on
+  workflow orchestration for large-scale simulation campaigns. Rather than UI improvements, I prioritized the backend
+  primitives that would actually enable running simulations at scale: async job execution, campaign orchestration,
+  observability, and a CI/CD pipeline. These are the foundational building blocks the role describes &mdash; at larger
+  scale they would be expressed as Kubernetes Jobs, distributed task queues, production-grade monitoring, and automated
+  deployment gates, but the patterns are identical.
+</p>
+</div>
+
+<div class="section">
+<h2>1. Async Simulation Execution (Celery + Redis)</h2>
+
+<h3>The problem</h3>
+<p>
+  <code>POST /simulation</code> ran the entire simulation synchronously inside the HTTP request handler. The client
+  blocked for the full duration, there was no way to run multiple simulations in parallel, and a server restart
+  mid-run would silently lose the result.
+</p>
+
+<h3>What I did</h3>
+<p>
+  Moved simulation execution into a Celery background task backed by Redis as the message broker.
+  <code>POST /simulation</code> now returns a <code>job_id</code> immediately with an HTTP 202 Accepted response &mdash;
+  the 202 status code is a deliberate REST API design choice that signals to clients the work is queued, not complete.
+  Clients poll <code>GET /simulation/status/&lt;job_id&gt;</code> for completion. The Celery worker runs as a
+  separate container, fully decoupled from the web server.
+</p>
+
+<h3>Why it matters</h3>
+<p>
+  This is the same producer/consumer pattern that underpins large-scale workflow orchestration systems. With this
+  architecture, scaling worker capacity is a single command (<code>docker compose up --scale worker=N</code>) with no
+  code changes &mdash; the broker handles load distribution automatically.
+</p>
+</div>
+
+<div class="section">
+<h2>2. Simulation Campaign / Parameter Sweep</h2>
+
+<h3>The problem</h3>
+<p>
+  The app only supported running one simulation at a time with fixed parameters. Exploring a design space &mdash;
+  varying orbital parameters across many runs &mdash; required manual effort with no coordination or aggregate tracking.
+</p>
+
+<h3>What I did</h3>
+<p>
+  Added two new endpoints:
+</p>
+<ul>
+  <li><code>POST /campaign</code> &mdash; accepts a base agent configuration and a <code>sweep</code> dictionary
+  mapping dot-notation parameter paths (e.g. <code>Body2.velocity.y</code>) to lists of values. Multiple sweep keys
+  produce a full Cartesian product of all combinations. All jobs are dispatched in parallel using a Celery group and
+  tracked under a single <code>campaign_id</code>.</li>
+  <li><code>GET /campaign/&lt;campaign_id&gt;/status</code> &mdash; returns aggregate progress (completed, pending,
+  failed) and per-job details including which parameter values each job was run with.</li>
+</ul>
+<p>
+  A <code>Campaign</code> table was added to the database to store the mapping of each <code>campaign_id</code> to its
+  constituent job IDs and parameter sets, making campaigns reconstructable after the fact rather than ephemeral.
+</p>
+
+<h3>Example</h3>
+<p>
+  Sweeping <code>Body2.velocity.y</code> across six values fans out six simulations simultaneously. Sweeping two
+  parameters simultaneously &mdash; say <code>Body2.velocity.y</code> across four values and <code>Body2.mass</code>
+  across three &mdash; produces twelve jobs covering the full design space automatically.
+</p>
+
+<h3>Why it matters</h3>
+<p>
+  This directly addresses the core problem the role describes: enabling teams to explore vast design spaces. The campaign
+  abstraction gives engineers a single handle for a batch of related simulations rather than managing individual jobs,
+  and the Cartesian product expansion means complex multi-dimensional sweeps require no custom orchestration logic from
+  the caller.
+</p>
+</div>
+
+<div class="section">
+<h2>3. Observability (Prometheus + Grafana)</h2>
+
+<h3>The problem</h3>
+<p>
+  Once work is distributed across multiple processes, the system becomes opaque. Without instrumentation there is no
+  way to detect degradation, set SLOs, or understand throughput.
+</p>
+
+<h3>What I did</h3>
+<p>
+  Instrumented the Flask app with <code>prometheus_client</code>, exposing a <code>/metrics</code> endpoint. Added
+  custom metrics:
+</p>
+<ul>
+  <li><code>simulations_submitted_total</code> &mdash; counter of jobs entered into the queue</li>
+  <li><code>simulations_completed_total</code> &mdash; counter labeled by status (success / failure)</li>
+  <li><code>simulation_duration_seconds</code> &mdash; histogram of wall-clock simulation time</li>
+  <li><code>campaigns_submitted_total</code> &mdash; counter of campaigns submitted</li>
+  <li><code>campaign_size_jobs</code> &mdash; histogram of jobs per campaign</li>
+</ul>
+<p>
+  Added Prometheus and Grafana to <code>docker-compose.yml</code> as first-class services. The Grafana datasource and
+  dashboard are version-controlled and auto-loaded on startup &mdash; no manual setup required. The dashboard includes
+  panels for submission rate, duration percentiles (p50 / p95), and outcome breakdown by status.
+</p>
+
+<h3>Why it matters</h3>
+<p>
+  The duration histogram is what you would use to define and monitor an SLO &mdash; for example, p95 simulation
+  completion under 10 seconds. The outcome labels make failures visible immediately, even if no user reports them.
+  Treating observability as part of the system definition (version-controlled, provisioned at startup) rather than
+  a manual operational concern is a prerequisite for reliable production operations.
+</p>
+</div>
+
+<div class="section">
+<h2>4. CI/CD Pipeline (GitHub Actions)</h2>
+
+<h3>The problem</h3>
+<p>
+  The codebase had no automated quality gates. Changes could introduce syntax errors, broken imports, or Docker build
+  failures without any automated signal before they reached the main branch.
+</p>
+
+<h3>What I did</h3>
+<p>
+  Added a four-stage GitHub Actions pipeline at <code>.github/workflows/ci.yml</code> that runs on every push and pull
+  request to <code>main</code>:
+</p>
+
+<table>
+  <tr><th>Stage</th><th>What runs</th><th>Fails if</th></tr>
+  <tr><td><strong>Lint</strong></td><td><code>ruff check app/</code></td><td>Any Python error or unused import</td></tr>
+  <tr><td><strong>Test</strong></td><td><code>pytest app/tests/ -v</code></td><td>Any test fails</td></tr>
+  <tr><td><strong>Build</strong></td><td><code>docker compose build</code></td><td>Any Docker build error</td></tr>
+  <tr><td><strong>Security Scan</strong></td><td>Trivy filesystem scan on <code>./app</code></td><td>Any unpatched CRITICAL CVE in dependencies</td></tr>
+</table>
+
+<p>
+  Alongside the pipeline, I added a test suite covering the core business logic:
+</p>
+<ul>
+  <li><strong>QRangeStore</strong> &mdash; boundary conditions, overlapping ranges, invalid input, float keys</li>
+  <li><strong>Campaign sweep expansion</strong> &mdash; single-param sweep, Cartesian product, base config immutability</li>
+  <li><strong>Physics functions</strong> &mdash; position propagation, gravitational attraction direction and magnitude scaling</li>
+  <li><strong>Flask API</strong> &mdash; health check, metrics endpoint, simulation submission (Celery mocked), 404 on unknown campaign</li>
+</ul>
+
+<h3>Why it matters</h3>
+<p>
+  Lint and Test run in parallel as independent jobs, keeping feedback fast. The security scan ensures dependency
+  vulnerabilities are caught before they reach production &mdash; a meaningful gate given the aerospace and defense
+  context. In a production pipeline, this would be extended with integration tests that spin up the full Docker stack
+  and exercise the campaign API end-to-end.
+</p>
+</div>
+
+<div class="section">
+<h2>5. Physics Bug Fix</h2>
+
+<h3>The problem</h3>
+<p>
+  In <code>modsim.py</code>, Body1's velocity state manager used the <code>identity</code> function instead of
+  <code>propagate_velocity</code>. Body1 was not experiencing gravitational attraction from Body2, making the
+  two-body simulation physically asymmetric and incorrect.
+</p>
+
+<h3>What I did</h3>
+<p>
+  Updated Body1's velocity state manager to consume <code>agent!(Body2).position</code> and
+  <code>agent!(Body2).mass</code> and apply <code>propagate_velocity</code>, matching the correct implementation
+  already in place for Body2. Both bodies now experience mutual gravitational attraction. Also removed an unused
+  import (<code>from random import random</code>) flagged by the new lint step.
+</p>
+</div>
+
+<div class="section">
+<h2>6. DevOps Improvements</h2>
+
+<h3>Observability as infrastructure</h3>
+<p>
+  Prometheus and Grafana are provisioned directly in <code>docker-compose.yml</code> alongside the application
+  services. The Grafana datasource and dashboard are version-controlled and auto-loaded on startup &mdash; no manual
+  configuration required. This treats observability as part of the system definition, not an operational afterthought.
+</p>
+
+<h3>Health checks and startup ordering</h3>
+<p>
+  All three core services &mdash; Redis, the Flask API, and the Celery worker &mdash; have Docker health checks with
+  appropriate intervals and retry logic. The API and worker use <code>depends_on: condition: service_healthy</code>
+  for Redis, so neither starts until the broker is confirmed ready. Without this, workers race against Redis on
+  startup and can fail silently, dropping jobs before any work begins.
+</p>
+
+<h3>Automatic recovery</h3>
+<p>
+  All services are configured with <code>restart: unless-stopped</code>. A worker that crashes mid-campaign restarts
+  automatically &mdash; jobs remain durable in Redis until acknowledged, so in-flight work is not lost.
+</p>
+
+<h3>Shared persistent storage</h3>
+<p>
+  The SQLite database is mounted via a named Docker volume (<code>db_data</code>) shared between the API and worker
+  containers, replacing the original anonymous volume that was not reliably shared between containers.
+</p>
+
+<p>
+  At production scale &mdash; Kubernetes rather than Docker Compose &mdash; these same patterns are expressed as
+  liveness and readiness probes, pod restart policies, and Helm chart definitions. The intent is identical.
+</p>
+</div>
+
+<div class="section">
+<h2>Trade-offs and Known Limitations</h2>
+
+<ul>
+  <li>
+    <span class="label">SQLite:</span> Used for simplicity. In production this would be Postgres (which Sedaro
+    already uses), enabling concurrent writes from multiple workers without locking. The SQLAlchemy models are
+    database-agnostic and the migration is a one-line connection string change.
+  </li>
+  <li>
+    <span class="label">Metrics recorded client-side:</span> Simulation duration and completion metrics are recorded
+    in the status endpoint rather than pushed directly from the worker process. A production system would use a
+    Prometheus Pushgateway or multiprocess mode to capture metrics from worker processes independently of client
+    polling.
+  </li>
+  <li>
+    <span class="label">Integration tests:</span> The test suite covers unit-level business logic and mocked API
+    behavior. A production pipeline would add integration tests that spin up the full Docker stack and exercise the
+    campaign API end-to-end against a real Redis and database instance.
+  </li>
+  <li>
+    <span class="label">No authentication:</span> The campaign and status endpoints are unauthenticated. Not
+    appropriate for a production deployment but out of scope for this exercise.
+  </li>
+</ul>
+</div>
+
+</body>
+</html>
