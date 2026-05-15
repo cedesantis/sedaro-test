@@ -47,7 +47,7 @@ class QRangeStore:
         self.store.append((low, high, value))
 
     def __getitem__(self, key):
-        ret = [v for (l, h, v) in self.store if l <= key < h]
+        ret = [v for (lo, hi, v) in self.store if lo <= key < hi]
         if not ret:
             raise IndexError("Not found.")
         return ret

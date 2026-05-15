@@ -1,4 +1,3 @@
-import pytest
 from app import _expand_sweep, _set_nested
 
 

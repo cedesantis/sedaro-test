@@ -152,7 +152,7 @@ class Simulator:
                     self.put(agentId, baseQuery, universe, newState, base)
                 base[query["content"]["field"]] = data
             case "Tuple":
-                raise Exception(f"Tuple production not yet implemented")
+                raise Exception("Tuple production not yet implemented")
 
     def simulate(self, iterations: int = 500):
         """Simulate the universe for a given number of iterations."""
